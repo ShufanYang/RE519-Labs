@@ -1,0 +1,1328 @@
+---
+title: "Lab 08 Predictive Modeling: Regression, Trees and Submarkets"
+subtitle: "RE 519 Data Analytics and Visualization | Autumn 2026"
+author: "" #remember to add your name when you submit the lab
+date: ""
+output:
+  cleanrmd::html_document_clean:
+    theme: almond
+    toc: true
+    toc_depth: 3
+    css: custom.css
+    mathjax: "https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"
+    md_extensions: +tex_math_dollars+tex_math_single_backslash
+    df_print: paged
+editor_options:
+  markdown:
+    wrap: 72
+---
+
+```{r setup, include=FALSE}
+# show code in the HTML, but hide package start-up messages and warnings
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+```
+
+------------------------------------------------------------------------
+
+<!-- start of the main lab content -->
+
+Lab 8 joins the last two lectures into one workflow. In Lab 7 we used
+regression to **explain** prices: we checked assumptions and read
+coefficients. Here we use regression and trees to **predict** prices of
+homes the model has never seen. Then we drop the price column and look
+for submarkets with clustering.
+
+One question runs through the whole lab:
+
+> *If we train a model on 2023 sales, how well does it price the homes
+> that sell next, in early 2024?*
+
+That is the question an automated valuation model (AVM) faces. It is
+also the question Zillow Offers got wrong in 2021 (Lecture 8, slide 2).
+A classic paper on this way of thinking is [Statistical Modeling: The
+Two Cultures (Breiman,
+2001)](https://projecteuclid.org/journals/statistical-science/volume-16/issue-3/Statistical-Modeling--The-Two-Cultures-with-comments-and-a/10.1214/ss/1009213726.full).
+
+The due date for each lab is on the Canvas website. Submit your Rmd, HTML, and any other files needed to rerun the code.
+
+**Use of AI.** You may use generative AI tools as you would use a human
+collaborator. Do not ask them for answers or copy solutions. Name the
+tool and add a short paragraph on how you used it. More information on
+[Academic
+Integrity](https://www.yuehaoyu.com/data-analytics-visualization/syllabus/#academic-integrity)
+and [the Use of
+AI](https://www.yuehaoyu.com/data-analytics-visualization/syllabus/#use-of-ai).
+
+**Run time.** Knitting the whole file takes about 5 to 10 minutes,
+because Parts 3 and 4 fit several hundred models. While you experiment,
+run chunks one at a time in RStudio (the green arrow) and knit only at
+the end. We do not use `cache=TRUE`: a cached chunk is not rerun when an
+earlier chunk changes, so it can silently show old results.
+
+------------------------------------------------------------------------
+
+## Setup
+
+We use [`tidymodels`](https://www.tidymodels.org), a framework for
+modeling in R that follows tidyverse principles. Each model engine comes
+from its own package (`glmnet`, `rpart`, `ranger`, `xgboost`), and
+`tidymodels` gives all of them the same interface. Machine learning is
+often done in Python, and the ideas carry over directly. Two guides:
+[Python for R users](https://rebeccabarter.com/blog/2023-09-11-from_r_to_python)
+and [an R and Python conversion
+sheet](https://www.mit.edu/~amidi/teaching/data-science-tools/conversion-guide/r-python-data-manipulation/).
+
+```{r}
+# --- install once, then keep these lines commented out ---
+#install.packages(c("tidymodels", "glmnet", "ranger", "xgboost", "rpart.plot", "cluster"))
+# devtools::install_github("andykrause/kingCoData")
+
+# --- load packages (run every time you open R) ---
+library(tidyverse)   # data wrangling (dplyr, tidyr) and plots (ggplot2)
+library(tidymodels)  # modeling framework: rsample, recipes, parsnip, workflows, tune, yardstick
+library(kingCoData)  # King County sales data (Andy Krause, Zillow)
+library(rpart.plot)  # draws decision trees
+library(cluster)     # silhouette() for choosing k in k-means
+tidymodels_prefer()  # if two packages share a function name, use the tidymodels one
+```
+
+------------------------------------------------------------------------
+
+## Part 1: Load the Data and Check for Leakage
+
+We use the King County sales data from Lab 7, from January 2023 to March
+2024. The 2023 sales train the models; the first three months of 2024
+play the role of "the future". (The lectures used older 2014 to 2015
+data, so numbers will differ from the slides.)
+
+```{r}
+data(kingco_sales)  # load the sales table (one row per sale, 1999 to 2025)
+
+sales <- kingco_sales %>%
+  mutate(sale_date = as.Date(sale_date)) %>%        # make sure the date is a Date, not text
+  filter(sale_date >= as.Date("2023-01-01"),        # keep January 2023 ...
+         sale_date <= as.Date("2024-03-31"))        # ... through March 2024
+
+nrow(sales)                            # number of sales we start with
+stopifnot(all(sales$sale_price > 0))   # log() needs positive prices; stop here if any are not
+```
+
+### Leakage
+
+Leakage means the model saw part of the answer (Lecture 8, slide 20).
+Our model prices a home **on the day it sells**, so it may only use what
+was known **before** that day. For every column, row and step, ask:
+
+1.  **Timing:** was it known before the sale?
+2.  **Source:** was it built from the price itself?
+3.  **Match:** does the record describe the home that actually sold?
+4.  **Split:** does the test copy the future, untouched by our choices?
+
+Two examples from this data. We leave out the assessed values
+(`land_val`, `imp_val`), because the assessor set them in 2025, partly
+from these very sales. And we drop sales of homes **rebuilt** around the
+sale, because their record describes a different house. Homes that were
+simply hard to price stay in: remove a row only when its record is
+**wrong**, never because it is **hard to predict**.
+
+```{r}
+# drop only the rows whose record describes a DIFFERENT house than the one sold
+sales_clean <- sales %>%
+  filter(!join_status %in% c("rebuilt - before", "rebuilt - after"))  # ! means "not"
+
+nrow(sales) - nrow(sales_clean)  # how many sales we removed
+```
+
+### Choose Features
+
+Every model gets the same columns; each model family prepares them in
+its own way (Part 2).
+
+```{r}
+sales_model <- sales_clean %>%
+  mutate(
+    log_price      = log(sale_price),   # the outcome every model predicts (see Part 2)
+    baths          = bath_full + 0.75 * bath_3qtr + 0.5 * bath_half,  # one bathroom count
+    sale_year      = as.integer(format(sale_date, "%Y")),             # e.g. 2023
+    # effective year: the year built, or the year of the last renovation
+    # if that renovation happened BEFORE the sale year (leakage check 1)
+    eff_year       = if_else(year_reno > 0 & year_reno < sale_year,
+                             pmax(year_built, year_reno),   # pmax = the later of the two years
+                             year_built),
+    # add up the 0 to 4 view ratings into two scores (a simplification; see below)
+    view_mountains = view_rainier + view_olympics + view_cascades + view_territorial,
+    view_water     = view_sound + view_lakewash + view_lakesamm + view_otherwater,
+    waterfront     = as.integer(wfnt > 0), # wfnt codes WHICH water body; we only need yes (1) or no (0)
+    area           = factor(area)          # assessment area code: a place, not square feet
+  ) %>%
+  select(sale_id, pinx, sale_date, submarket,       # IDs and dates: never predictors
+         sale_price, log_price,                     # outcome, in dollars and in logs
+         sqft, sqft_lot, year_built, year_reno, eff_year, beds, baths,   # the house
+         grade, condition, view_mountains, view_water, view_skyline, waterfront,
+         latitude, longitude, area,                 # location
+         land_val, imp_val)                         # kept ONLY to show the leak; never in the formula
+
+# one formula, shared by every model: outcome ~ predictors
+# (no land_val, imp_val or year_reno: the audit ruled them out or folded them into eff_year)
+model_formula <- log_price ~ sqft + sqft_lot + year_built + eff_year + beds +
+  baths + grade + condition + view_mountains + view_water + view_skyline +
+  waterfront + latitude + longitude + area
+```
+
+`area` is the **assessment area** (or appraisal area) code: a
+geographic sub-zone the King County Assessor uses to value properties
+and study local markets. It is a place, not a size in square feet, so
+we treat it as a label (a factor). `eff_year` is the year built or of
+the last renovation, counting only renovations **before** the sale.
+Location enters as latitude and longitude for the trees and as `area`
+for the linear models.
+
+### Split by Time, Group by House
+
+We train on 2023 and test once on January to March 2024, the way the
+model would be used.
+
+```{r}
+# split by time: the past trains the model, the future tests it
+train_data <- sales_model %>% filter(sale_date <  as.Date("2024-01-01"))  # all 2023 sales
+test_data  <- sales_model %>% filter(sale_date >= as.Date("2024-01-01"))  # Jan to Mar 2024
+
+# make_splits() stores both sets in one rsample object;
+# last_fit() in Part 5 uses it to train on 2023 and test on 2024 in one step
+time_split <- make_splits(train_data, assessment = test_data)
+time_split  # prints <training / test / total> row counts
+```
+
+To tune the models we use 5 fold cross validation inside 2023. Some
+homes sold twice, so the folds are built **by house** (`pinx`): both
+sales land in the same fold.
+
+```{r}
+# how many homes sold more than once in 2023? (these could leak across folds)
+train_data %>%
+  count(pinx) %>%      # number of sales per parcel
+  filter(n > 1) %>%    # parcels that sold 2+ times
+  nrow()
+
+set.seed(519)  # folds are drawn at random: a fixed seed gives everyone the same folds
+# 5 folds built BY HOUSE: all sales of one parcel land in the same fold
+folds <- group_vfold_cv(train_data, group = pinx, v = 5)
+folds  # each row: one fold, with <analysis / assessment> sizes
+```
+
+------------------------------------------------------------------------
+
+## Part 2: Explore the Training Data
+
+A prediction model still needs a look at the data, but only checks that
+lead to a decision. We explore the **training data only**: changing the
+model after looking at the test set would make the test unfair.
+
+### Missing and Odd Values
+
+```{r}
+colSums(is.na(train_data))  # number of missing values in each column (0 = none)
+
+# count values that look odd or impossible
+train_data %>%
+  summarise(no_bedrooms      = sum(beds == 0),             # TRUE counts as 1, so sum() counts them
+            no_bathrooms     = sum(baths == 0),
+            under_500_sqft   = sum(sqft < 500),
+            lot_under_1000   = sum(sqft_lot < 1000),
+            price_under_150k = sum(sale_price < 150000),
+            repeated_ids     = sum(duplicated(sale_id)))   # the same sale listed twice?
+```
+
+No missing values and very few odd ones (lots under 1,000 sqft are
+townhomes), so we keep all rows.
+
+### Shape of Each Variable
+
+Skewness above 1 means a long right tail. A max far above the median
+means a variable spans orders of magnitude.
+
+```{r}
+# skewness: 0 = symmetric, above 1 = long right tail, below -1 = long left tail
+skewness <- function(x) mean((x - mean(x))^3) / sd(x)^3
+
+shape_table <- train_data %>%
+  select(sale_price, sqft, sqft_lot, year_built, beds, baths, grade) %>%
+  pivot_longer(everything(), names_to = "variable") %>%   # long format: one row per (home, variable)
+  group_by(variable) %>%                                 # then summarise each variable
+  summarise(
+    min          = min(value),
+    median       = median(value),
+    max          = max(value),
+    max_over_med = max / median,                 # far above 10 = spans orders of magnitude
+    n_unique     = n_distinct(value),            # few values = a count or a rating, not a smooth size
+    skew_raw     = skewness(value),
+    skew_log     = if (min(value) > 0) skewness(log(value)) else NA_real_  # log only works above 0
+  ) %>%
+  arrange(desc(skew_raw))                        # most skewed variables first
+
+shape_table
+```
+
+Price and lot size are strongly skewed and become close to symmetric
+after a log. `beds` has few values and some zeros, so it stays as is.
+
+### Prices Over Time
+
+```{r fig.width=8, fig.height=3.5}
+# median sale price per month in the training year
+train_data %>%
+  mutate(month = as.Date(format(sale_date, "%Y-%m-01"))) %>%   # round each date down to its month
+  group_by(month) %>%
+  summarise(median_price = median(sale_price), sales = n()) %>%
+  ggplot(aes(month, median_price)) +
+  geom_line(color = "#4B2E83", linewidth = 1) +
+  geom_point(aes(size = sales), color = "#4B2E83") +           # bigger point = more sales that month
+  scale_y_continuous(labels = scales::dollar) +
+  theme_minimal(base_size = 12) +
+  labs(x = NULL, y = "Median sale price", size = "Sales",
+       title = "Monthly median sale price, King County, 2023 (training data)")
+```
+
+Prices rise in spring and dip in winter. The market moves, which is why
+we test on later sales. We come back to this in Part 5.
+
+### Prices on a Map
+
+```{r fig.width=7, fig.height=7}
+# each 2023 sale as a dot at its location, colored by price
+ggplot(train_data, aes(longitude, latitude, color = log_price)) +
+  geom_point(size = 0.3, alpha = 0.6) +                  # small, see-through dots: many overlap
+  scale_color_viridis_c(name = "Sale price",
+                        # the color scale is in logs; show the legend in dollars instead
+                        labels = function(x) scales::dollar(round(exp(x), -3))) +
+  coord_quickmap() +                                     # keep the map's proportions roughly right
+  theme_minimal(base_size = 12) +
+  labs(x = "Longitude", y = "Latitude",
+       title = "2023 sales by price")
+```
+
+Location drives price, so it must be in every model.
+
+### From Exploration to Transformations
+
+**The outcome.** Every model predicts `log_price`: price is skewed, and
+in real estate a percent error matters more than a dollar error (a
+$50k miss hurts more on a $400k home than on a $4M one). We created
+`log_price` before the split; a log learns nothing from the data, so it
+leaks nothing. Predictions go back to dollars with `exp()` for scoring.
+
+**The predictors.** What a model needs depends on its family:
+
+| Model family | Scale (normalize)? | Log skewed sizes? |
+|----|----|----|
+| OLS | not needed | yes |
+| Ridge and lasso | **yes**: the penalty treats all coefficients alike | yes |
+| KNN, k-means, PCA | **yes**: distances add up raw units | yes |
+| Trees, forests, boosting | no | no effect |
+
+Trees ignore a log because they only ask "is sqft below a cutoff?", and
+a log keeps the order of homes. For linear models, prefer a gentle
+spline over high degree polynomials, which shoot off at the edges of the
+data. And keep every step that learns from data (scaling, splines)
+inside the recipe, so it is learned on training folds only.
+
+------------------------------------------------------------------------
+
+## Part 3: Linear Models: OLS, Ridge and Lasso
+
+### The Linear Recipe
+
+A recipe lists the preparation steps. It is **not trained yet**; it is
+trained on each analysis fold during CV, then on all training data at
+the end.
+
+```{r}
+# a recipe = the list of preparation steps for the linear models
+# it is NOT run yet: tidymodels learns each step on the training folds only
+linear_rec <- recipe(model_formula, data = train_data) %>%
+  step_log(sqft, sqft_lot) %>%              # skewed sizes: take logs (Part 2)
+  step_ns(year_built, deg_free = 3) %>%     # natural spline: a gentle curve for age (see below)
+  step_novel(area) %>%                      # safety net: an area that appears only in new data
+  step_other(area, threshold = 30) %>%      # pool areas with fewer than 30 sales into "other"
+  step_dummy(all_nominal_predictors()) %>%  # turn each area into its own 0/1 column
+  step_zv(all_predictors()) %>%             # drop any column that has a single value
+  step_normalize(all_numeric_predictors())  # mean 0, sd 1 for every predictor (needed for penalties)
+```
+
+Why a curve for `year_built`? Price does not rise or fall in a straight
+line with age. Old homes in the city and new homes in the suburbs both
+sell high, while homes from the middle of the century sell lower. A
+natural spline lets the linear model follow that shape. (Try
+`train_data %>% group_by(year_built) %>% summarise(median(sale_price))`
+and plot it.)
+
+You can look at the prepared training data with
+`linear_rec %>% prep() %>% bake(new_data = NULL)`.
+
+### Baseline: Ordinary Least Squares
+
+Always start with a simple baseline. If a complex model cannot beat it,
+the complexity is not worth it.
+
+```{r}
+# a workflow bundles the recipe (preparation) with the model
+ols_wf <- workflow() %>%
+  add_recipe(linear_rec) %>%
+  add_model(linear_reg() %>% set_engine("lm"))   # plain least squares, as in Lab 7
+
+# fit_resamples(): fit on 4 folds, score on the 5th, five times over
+ols_res <- fit_resamples(ols_wf, resamples = folds,
+                         metrics = metric_set(rmse, rsq),          # RMSE (error) and R-squared (fit)
+                         control = control_resamples(save_workflow = TRUE))
+collect_metrics(ols_res)  # the average of the 5 fold scores, with its standard error
+```
+
+The RMSE here is on the **log scale**. An RMSE of 0.20 in log price
+means a typical miss of roughly 20%.
+
+### Lasso and Ridge
+
+In `tidymodels` the model type (`linear_reg`) and the engine (`glmnet`)
+are separate. `mixture = 1` is lasso, `mixture = 0` is ridge, and values
+in between give elastic net. `penalty` is λ, and `tune()` marks it as a
+knob for CV to choose.
+
+```{r}
+# model specifications: penalty = lambda, tune() = "let cross validation choose it"
+lasso_spec <- linear_reg(penalty = tune(), mixture = 1) %>% set_engine("glmnet")  # mixture 1 = lasso
+ridge_spec <- linear_reg(penalty = tune(), mixture = 0) %>% set_engine("glmnet")  # mixture 0 = ridge
+
+# same recipe as OLS, different model
+lasso_wf <- workflow() %>% add_recipe(linear_rec) %>% add_model(lasso_spec)
+ridge_wf <- workflow() %>% add_recipe(linear_rec) %>% add_model(ridge_spec)
+```
+
+The size of a sensible λ depends on the **units of Y**. With log price,
+useful values sit between about $10^{-6}$ and $10^{0}$.
+`penalty(range = c(-6, 0))` means exactly that range on the log10
+scale.
+
+```{r}
+# 30 lambda values, evenly spaced on the log10 scale from 10^-6 to 10^0
+lambda_grid <- grid_regular(penalty(range = c(-6, 0)), levels = 30)
+```
+
+```{r}
+# try every lambda in the grid on every fold (30 values x 5 folds per model)
+lasso_res <- tune_grid(lasso_wf, resamples = folds, grid = lambda_grid,
+                       metrics = metric_set(rmse, rsq))
+ridge_res <- tune_grid(ridge_wf, resamples = folds, grid = lambda_grid,
+                       metrics = metric_set(rmse, rsq))
+```
+
+```{r fig.width=8, fig.height=4}
+# validation curves: CV error against lambda, for both models in one plot
+bind_rows(
+  collect_metrics(lasso_res) %>% mutate(model = "Lasso"),   # label the rows so we can color them
+  collect_metrics(ridge_res) %>% mutate(model = "Ridge")
+) %>%
+  filter(.metric == "rmse") %>%                             # plot RMSE only
+  ggplot(aes(penalty, mean, color = model)) +
+  geom_line(linewidth = 1) +
+  geom_ribbon(aes(ymin = mean - std_err, ymax = mean + std_err, fill = model),  # +/- 1 standard error
+              alpha = 0.15, color = NA) +
+  scale_x_log10() +                                         # lambda spans 6 orders of magnitude
+  scale_color_manual(values = c(Lasso = "#4B2E83", Ridge = "#B7A57A")) +
+  scale_fill_manual(values = c(Lasso = "#4B2E83", Ridge = "#B7A57A")) +
+  theme_minimal(base_size = 12) +
+  labs(x = "Penalty lambda (log10 scale)", y = "CV RMSE (log price)",
+       title = "Validation curves for lasso and ridge",
+       subtitle = "Band = plus or minus 1 standard error across the 5 folds")
+```
+
+Notice how flat both curves are on the left. With about 12,000 training
+sales and fewer than 100 columns, OLS is already stable, so a penalty
+adds little. Compare Lecture 8, slide 13 (more data lets you afford more
+flexibility) and slide 22 (with only 50 houses, OLS coefficients flip
+sign). Regularization pays off when columns are many and rows are few.
+
+### Choose λ with the 1SE Rule
+
+Lecture 8 (slide 27) gives two choices: λ min (lowest CV error) and λ
+1SE (the **largest** λ whose CV error is within one standard error of
+the best). The 1SE choice is simpler and nearly as good. In `glmnet`
+this is `lambda.1se`; in `tidymodels` it is `select_by_one_std_err()`.
+We sort by `desc(penalty)` because a larger penalty means a simpler
+model.
+
+```{r}
+best_lasso_min <- select_best(lasso_res, metric = "rmse")     # lambda min: lowest CV error
+# lambda 1SE: the LARGEST lambda within one standard error of the best
+# desc(penalty) tells it that a larger penalty means a simpler model
+best_lasso     <- select_by_one_std_err(lasso_res, desc(penalty), metric = "rmse")
+best_ridge     <- select_by_one_std_err(ridge_res, desc(penalty), metric = "rmse")
+
+# show the three choices side by side
+bind_rows(lambda_min_lasso = best_lasso_min, lambda_1se_lasso = best_lasso,
+          lambda_1se_ridge = best_ridge, .id = "choice")
+```
+
+### Coefficient Paths and Zeros
+
+We refit the lasso on all training data and draw its coefficient path,
+as in Lecture 8, slide 26. Read the plot from right (heavy penalty, all
+coefficients at zero) to left (no penalty, close to OLS).
+
+```{r fig.width=8, fig.height=5}
+# plug the chosen lambda into the workflow, then fit on ALL training data
+lasso_fit <- finalize_workflow(lasso_wf, best_lasso) %>% fit(train_data)
+
+# extract_fit_engine() returns the underlying glmnet object, which knows its whole path
+plot(extract_fit_engine(lasso_fit), xvar = "lambda")  # one line per coefficient
+abline(v = log(best_lasso$penalty), lty = 2)          # dashed line at our chosen lambda
+```
+
+Which predictors did the lasso set to exactly zero?
+
+```{r}
+tidy(lasso_fit) %>%          # one row per coefficient at the chosen lambda
+  filter(estimate == 0) %>%  # keep those the lasso set to exactly zero
+  pull(term)                 # print just their names
+```
+
+------------------------------------------------------------------------
+
+## Part 4: Trees, Forests and Boosting
+
+### The Tree Recipe: Almost Nothing to Do
+
+Trees split on cutoffs, so they need no logs and no scaling (Part 2).
+`rpart` and `ranger` also handle the `area` factor directly.
+
+```{r}
+# trees need no logs, no scaling and no dummies: the recipe only names the formula
+tree_rec <- recipe(model_formula, data = train_data)
+```
+
+### A Small Tree You Can Read
+
+A deep tree predicts well but cannot be read. To see *how* a tree
+thinks, we first grow a tree with only 3 levels of questions. For easier
+reading we fit this one in **dollars** and leave out `area` (a split on
+dozens of area codes cannot be read). It must find location from
+latitude and longitude instead, as in the lecture.
+
+```{r fig.width=10, fig.height=5}
+# a deliberately small tree (3 levels of questions), fit in dollars so it is easy to read
+small_tree <- decision_tree(tree_depth = 3, cost_complexity = 0) %>%  # depth 3, no pruning
+  set_mode("regression") %>%     # predict a number (price), not a class
+  set_engine("rpart") %>%        # the classic CART implementation
+  fit(sale_price ~ sqft + grade + year_built + latitude + longitude,   # few, readable columns
+      data = train_data)
+
+rpart.plot(extract_fit_engine(small_tree),  # draw the fitted rpart tree
+           type = 2, extra = 101,           # split labels under each box; show n and % of homes
+           under = TRUE, roundint = FALSE,
+           box.palette = "Purples", digits = 3)
+```
+
+Each box shows the average price of the homes that reach it, the number
+of homes, and their share of the training data. Compare it with Lecture
+8, slides 4 to 7: the tree cuts the map into boxes using location and
+size.
+
+### A Tuned Tree
+
+Now we let cross validation choose two knobs (Lecture 9, slide 11):
+
+-   `cost_complexity` (α): the price charged for each extra leaf. A
+    larger α prunes more.
+-   `min_n`: the smallest number of homes allowed in a node before it
+    can split. A larger `min_n` also limits how far the tree grows.
+
+We fix `tree_depth = 30` (the `rpart` maximum) and let α do the
+pruning.
+
+```{r}
+tree_spec <- decision_tree(cost_complexity = tune(),  # alpha: the price of each extra leaf
+                           min_n = tune(),            # smallest node that may still split
+                           tree_depth = 30) %>%       # let it grow deep; alpha does the pruning
+  set_mode("regression") %>%
+  set_engine("rpart")
+
+tree_wf <- workflow() %>% add_recipe(tree_rec) %>% add_model(tree_spec)
+
+# every combination of 6 alpha values and 3 min_n values
+tree_grid <- grid_regular(cost_complexity(range = c(-5, -2)),  # 10^-5 to 10^-2 (log10 scale)
+                          min_n(range = c(10, 80)),
+                          levels = c(cost_complexity = 6, min_n = 3))
+nrow(tree_grid)  # 18 combinations x 5 folds = 90 fits
+```
+
+```{r}
+# try all 18 combinations on all 5 folds
+tree_res <- tune_grid(tree_wf, resamples = folds, grid = tree_grid,
+                      metrics = metric_set(rmse, rsq))
+```
+
+```{r fig.width=8, fig.height=4}
+# autoplot() draws CV error for every combination in the grid
+autoplot(tree_res, metric = "rmse") +
+  theme_minimal(base_size = 12) +
+  labs(title = "Decision tree: CV error across alpha and min_n",
+       x = "Cost complexity alpha (log10 scale)", y = "CV RMSE (log price)")
+
+best_tree <- select_best(tree_res, metric = "rmse")  # the combination with the lowest CV error
+best_tree
+```
+
+### Random Forest
+
+One tree has high variance: a slightly different sample gives a
+different tree (Lecture 9, slide 12). A random forest grows many trees
+on bootstrap samples and averages them. At each split, a tree may only
+look at `mtry` randomly chosen predictors.
+
+Lecture 9, slide 15: **the number of trees is not a knob to tune**, so
+use enough (we use 500). **`mtry` is a knob**, so we tune it.
+
+```{r}
+rf_spec <- rand_forest(trees = 500,     # number of trees: not a knob, just use enough
+                       mtry = tune(),    # predictors each split may look at: a knob
+                       min_n = 5) %>%    # smallest node that may still split
+  set_mode("regression") %>%
+  set_engine("ranger",
+             respect.unordered.factors = "order", # treat area as a label, not a number
+             num.threads = parallel::detectCores())  # use all CPU cores to run faster
+
+rf_wf <- workflow() %>% add_recipe(tree_rec) %>% add_model(rf_spec)
+
+rf_grid <- tibble(mtry = c(3, 5, 15))  # 15 = all predictors = bagging
+```
+
+```{r}
+set.seed(519)  # forests use random draws (bootstrap samples, random columns): fix them
+rf_res <- tune_grid(rf_wf, resamples = folds, grid = rf_grid,
+                    metrics = metric_set(rmse, rsq))
+collect_metrics(rf_res) %>% filter(.metric == "rmse")  # CV error for each mtry
+best_rf <- select_best(rf_res, metric = "rmse")        # keep the best mtry
+```
+
+`mtry = 15` uses every predictor at every split. That is **bagging**
+(Lecture 9, slide 14). Did the decorrelation of a smaller `mtry` pay off
+on this data?
+
+### Boosting
+
+Boosting grows small trees one after another. Each new tree fits what
+the previous trees still got wrong (Lecture 9, slide 16). The learning
+rate keeps each step small. `xgboost` needs numbers only, so its recipe
+turns `area` into 0/1 columns.
+
+```{r}
+# xgboost needs numbers only, so area becomes 0/1 columns
+boost_rec <- tree_rec %>%
+  step_novel(area) %>%                    # safety net for an area unseen in training
+  step_dummy(all_nominal_predictors())    # one 0/1 column per area
+
+boost_spec <- boost_tree(trees = 600,           # how many small trees, added one after another
+                         learn_rate = tune(),   # how much each new tree may change the prediction
+                         tree_depth = tune(),   # how deep each small tree may grow
+                         min_n = 10) %>%
+  set_mode("regression") %>%
+  set_engine("xgboost", nthread = parallel::detectCores())
+
+boost_wf <- workflow() %>% add_recipe(boost_rec) %>% add_model(boost_spec)
+
+# three hand-picked combinations (each row is one setting to try)
+boost_grid <- tibble(learn_rate = c(0.03, 0.1, 0.1),
+                     tree_depth = c(6,    4,   6))
+```
+
+```{r}
+set.seed(519)  # boosting also uses random draws: fix them so results repeat
+boost_res <- tune_grid(boost_wf, resamples = folds, grid = boost_grid,
+                       metrics = metric_set(rmse, rsq))
+collect_metrics(boost_res) %>% filter(.metric == "rmse")  # CV error for each setting
+best_boost <- select_best(boost_res, metric = "rmse")
+```
+
+------------------------------------------------------------------------
+
+## Part 5: The Scoreboard: Test Once
+
+### How We Score: Error *and* Fairness
+
+Lecture 8 (slide 9) lists the usual error metrics and a box on
+how assessors score models. Here we use both. Let $\hat{y}$ be the
+predicted price and $y$ the sale price.
+
+| Measure | Formula | Question it answers |
+|----|----|----|
+| RMSE | $\sqrt{\text{mean}(y - \hat{y})^2}$ | Typical miss in dollars; big misses count a lot |
+| MAE | $\text{mean}\lvert y - \hat{y}\rvert$ | Average miss in dollars |
+| MdAPE | median of $\lvert y - \hat{y}\rvert / y$ | Typical **percent** miss; fair across cheap and expensive homes |
+| Median ratio | median of $\hat{y}/y$ | Is the model **too high or too low** overall? 1.00 = no bias |
+| COD | $100 \times \text{mean}\lvert r - \tilde{r}\rvert / \tilde{r}$ | Uniformity: how spread out the ratios are (lower is better) |
+| PRD | $\text{mean}(r) \,/\, (\sum \hat{y} / \sum y)$ | Regressivity: above 1 means cheaper homes are overvalued relative to expensive ones |
+
+Here $r = \hat{y}/y$ and $\tilde{r}$ is its median. The International
+Association of Assessing Officers (IAAO) treats a COD below 15 and a PRD
+between 0.98 and 1.03 as acceptable for single family homes.
+
+A note on the back transformation. `exp()` of a log prediction is a
+*typical* (median) price, which sits a little **below** the *average*
+price for homes like it. With our typical log error of about 0.16, the
+gap is only about 1%. It nudges RMSE and MAE in dollars, but not the
+median based measures, which is one reason assessors use them. If you
+need average prices, a standard fix (Duan's smearing) multiplies every
+prediction by the mean of `exp(residuals)` from the training data.
+
+```{r}
+# score_dollars(): turn log predictions back into dollars and compute every measure
+# input: a table with the true log_price and the predicted .pred (both in logs)
+score_dollars <- function(pred_df) {
+  pred_df %>%
+    mutate(price = exp(log_price),   # true sale price, in dollars
+           pred  = exp(.pred),       # predicted price, back in dollars
+           ratio = pred / price) %>% # above 1 = model too high; below 1 = too low
+    summarise(
+      RMSE         = sqrt(mean((price - pred)^2)),                     # typical miss, big misses weigh more
+      MAE          = mean(abs(price - pred)),                          # average miss
+      MdAPE        = 100 * median(abs(price - pred) / price),          # typical miss in percent
+      median_ratio = median(ratio),                                    # overall bias
+      COD          = 100 * mean(abs(ratio - median(ratio))) / median(ratio),  # uniformity
+      PRD          = mean(ratio) / (sum(pred) / sum(price))            # regressivity
+    )
+}
+```
+
+### Refit Each Model and Open the Test Set
+
+`last_fit()` does steps 4 and 5 of the workflow at once. It refits the
+finalized workflow on **all** training data and predicts the test set
+**once**.
+
+```{r}
+set.seed(519)  # the forest and boosting refits use random draws
+# last_fit(): refit each finalized workflow on ALL 2023 data, then predict the 2024 test set once
+final_fits <- list(
+  "OLS"           = last_fit(ols_wf, time_split),                     # nothing to tune
+  "Ridge"         = last_fit(finalize_workflow(ridge_wf, best_ridge), time_split),
+  "Lasso"         = last_fit(finalize_workflow(lasso_wf, best_lasso), time_split),
+  "Decision tree" = last_fit(finalize_workflow(tree_wf, best_tree), time_split),
+  "Random forest" = last_fit(finalize_workflow(rf_wf, best_rf), time_split),
+  "Boosting"      = last_fit(finalize_workflow(boost_wf, best_boost), time_split)
+)
+```
+
+```{r}
+# the CV estimate (from 2023 folds) of each model's chosen setting, to compare with the test
+cv_rmse <- tibble(
+  model = names(final_fits),
+  cv_rmse_log = c(
+    show_best(ols_res, metric = "rmse")$mean[1],
+    # for ridge and lasso we chose lambda 1SE, so look up the CV error at exactly that lambda
+    collect_metrics(ridge_res) %>% filter(.metric == "rmse", penalty == best_ridge$penalty) %>% pull(mean),
+    collect_metrics(lasso_res) %>% filter(.metric == "rmse", penalty == best_lasso$penalty) %>% pull(mean),
+    show_best(tree_res,  metric = "rmse")$mean[1],   # [1] = the best row
+    show_best(rf_res,    metric = "rmse")$mean[1],
+    show_best(boost_res, metric = "rmse")$mean[1]
+  )
+)
+
+scoreboard <- final_fits %>%
+  map(collect_predictions) %>%                         # test predictions of each model
+  map(~ bind_cols(score_dollars(.x),                   # dollar measures ...
+                  test_rmse_log = rmse_vec(.x$log_price, .x$.pred))) %>%  # ... plus test RMSE in logs
+  bind_rows(.id = "model") %>%                         # stack into one table, one row per model
+  left_join(cv_rmse, by = "model") %>%                 # add the CV estimate next to it
+  arrange(MdAPE)                                       # best typical percent error first
+
+# round and format for display
+scoreboard %>%
+  mutate(across(c(RMSE, MAE), ~ scales::dollar(.x, accuracy = 1000)),
+         across(c(MdAPE, COD), ~ round(.x, 1)),
+         across(c(median_ratio, PRD, cv_rmse_log, test_rmse_log), ~ round(.x, 3)))
+```
+
+How to read the table:
+
+-   **Ranking.** Do all metrics agree on the best model?
+-   **CV vs test.** `cv_rmse_log` is the estimate from 2023 folds.
+    `test_rmse_log` is what happened on 2024 sales. A gap means the
+    future looked different from the past.
+-   **Median ratio.** Below 1 means the model prices 2024 homes **too
+    low**. Random splits hide this kind of bias, because the test homes
+    come from the same months as the training homes. The section
+    *Looking Back* below shows why it happens.
+
+### Who Bears the Error? Errors by Price Tier
+
+A single average can hide unfair patterns. We split the test sales of
+the best model into five price tiers and look at the median ratio in
+each.
+
+```{r fig.width=8, fig.height=4}
+best_model <- scoreboard$model[1]   # the first row = lowest MdAPE
+
+final_fits[[best_model]] %>%
+  collect_predictions() %>%                              # its 2024 test predictions
+  mutate(price = exp(log_price), pred = exp(.pred), ratio = pred / price,
+         tier = ntile(price, 5)) %>%                     # 5 equal-sized price tiers (1 = cheapest)
+  group_by(tier) %>%
+  summarise(price_range  = paste0(scales::dollar(min(price) / 1000, accuracy = 1, suffix = "k"),
+                                  "\nto ",
+                                  scales::dollar(max(price) / 1000, accuracy = 1, suffix = "k")),
+            median_ratio = median(ratio),
+            MdAPE        = 100 * median(abs(pred - price) / price)) %>%
+  # x labels = tier number plus its price range, kept in tier order
+  ggplot(aes(fct_reorder(paste0(tier, "\n", price_range), tier), median_ratio)) +
+  geom_col(fill = "#4B2E83") +
+  geom_hline(yintercept = 1, linetype = 2) +             # dashed line = no bias
+  geom_text(aes(label = round(median_ratio, 2)), vjust = 1.5, color = "white") +
+  theme_minimal(base_size = 12) +
+  labs(x = "Price tier (1 = cheapest 20% of test sales) and its price range",
+       y = "Median predicted / sale price",
+       title = paste("Errors by price tier:", best_model))
+```
+
+Two things can show up here. If **all** bars sit below 1, the model is
+too low overall (the 2024 price rise). If the bars **fall as price
+rises**, the model is **regressive**: it values cheaper homes too high
+relative to expensive ones, which matches a PRD above 1. If such a model set property taxes, owners of cheaper
+homes would pay more than their fair share. One caution: grouping by the
+*sale* price exaggerates this pattern a little, because a home that sold
+unusually low lands in a low tier by chance.
+
+### What Does the Forest Rely On?
+
+Permutation importance shuffles one column and measures how much the
+error rises (Lecture 9, slide 18). We refit the forest once with
+importance turned on.
+
+```{r fig.width=7, fig.height=4.5}
+set.seed(519)  # permutation importance shuffles columns at random
+# refit the best forest once more, now asking ranger to compute permutation importance
+rf_imp_fit <- finalize_workflow(rf_wf, best_rf) %>%
+  update_model(                                   # swap in the same model with importance turned on
+    rand_forest(trees = 500, mtry = best_rf$mtry, min_n = 5) %>%
+      set_mode("regression") %>%
+      set_engine("ranger", importance = "permutation",
+                 respect.unordered.factors = "order",
+                 num.threads = parallel::detectCores())
+  ) %>%
+  fit(train_data)
+
+extract_fit_engine(rf_imp_fit)$variable.importance %>%   # a named vector: one value per column
+  enframe(name = "feature", value = "importance") %>%    # turn it into a two-column table
+  ggplot(aes(importance, fct_reorder(feature, importance))) +  # most important at the top
+  geom_col(fill = "#4B2E83") +
+  theme_minimal(base_size = 12) +
+  labs(x = "Increase in error when the column is shuffled", y = NULL,
+       title = "Random forest permutation importance")
+```
+
+Importance tells us what the model **uses**, not what **causes** a
+price. Correlated columns share or steal importance (for example `sqft`
+and `baths`).
+
+### Looking Back: Why Is Every Model Too Low?
+
+The test is done, so now we may look at the test months. (Looking
+earlier would have broken check 4.)
+
+```{r fig.width=8, fig.height=3.5}
+# monthly median price from 2020 on (the test is done, so we may now look at 2024)
+monthly <- kingco_sales %>%
+  mutate(sale_date = as.Date(sale_date),
+         month     = as.Date(format(sale_date, "%Y-%m-01"))) %>%  # round each date down to its month
+  filter(sale_date >= as.Date("2020-01-01")) %>%
+  group_by(month) %>%
+  summarise(median_price = median(sale_price), sales = n())
+
+monthly %>%
+  filter(month >= as.Date("2023-01-01"), month <= as.Date("2024-03-01")) %>%
+  ggplot(aes(month, median_price)) +
+  annotate("rect", xmin = as.Date("2023-12-16"), xmax = as.Date("2024-03-16"),  # shade the test months
+           ymin = -Inf, ymax = Inf, fill = "#B7A57A", alpha = 0.3) +
+  annotate("text", x = as.Date("2024-02-01"), y = Inf, label = "test",
+           vjust = 1.5) +
+  geom_line(color = "#4B2E83", linewidth = 1) +
+  geom_point(color = "#4B2E83") +
+  scale_y_continuous(labels = scales::dollar) +
+  theme_minimal(base_size = 12) +
+  labs(x = NULL, y = "Median sale price",
+       title = "Training year and test months")
+```
+
+```{r}
+# median price in the same three winter months, one year apart
+sales_model %>%
+  filter(format(sale_date, "%m") %in% c("01", "02", "03")) %>%   # January to March only
+  group_by(year = format(sale_date, "%Y")) %>%                    # 2023 vs 2024
+  summarise(median_price = median(sale_price)) %>%
+  # percent change from the first row (2023)
+  mutate(change = scales::percent(median_price / first(median_price) - 1, accuracy = 0.1))
+```
+
+Winter 2024 prices were clearly higher than winter 2023 prices. A model
+trained on 2023 learned 2023 prices, so it prices 2024 homes too low.
+This is the Zillow lesson from Lecture 8, slide 2, in the other
+direction: the market moved, and the model did not.
+
+#### Do Mortgage Rates Explain It?
+
+A natural idea is to add the monthly mortgage rate. The file
+`assets/mortgage_rates_monthly.csv` holds the monthly average of
+Freddie Mac's 30 year fixed rate ([FRED series
+MORTGAGE30US](https://fred.stlouisfed.org/series/MORTGAGE30US)), 2020 to
+2025. Note that this is a **national** rate, the same for every home in
+a month.
+
+```{r fig.width=8, fig.height=5}
+# monthly 30 year mortgage rate (Freddie Mac, via FRED), saved with the lab
+rates  <- read_csv("assets/mortgage_rates_monthly.csv", show_col_types = FALSE)
+market <- monthly %>% inner_join(rates, by = "month")   # one row per month: price and rate
+
+market %>%
+  transmute(month,
+            `King County median sale price ($1,000s)` = median_price / 1000,
+            `30 year mortgage rate (%)`               = rate30) %>%
+  pivot_longer(-month) %>%                              # long format: one panel per series
+  ggplot(aes(month, value)) +
+  geom_line(color = "#4B2E83", linewidth = 1) +
+  facet_wrap(~ name, ncol = 1, scales = "free_y") +     # stacked panels, each with its own y axis
+  theme_minimal(base_size = 12) +
+  labs(x = NULL, y = NULL, title = "Prices and mortgage rates, 2020 to 2025")
+```
+
+```{r}
+market_changes <- market %>%
+  arrange(month) %>%    # lag() needs the months in order
+  mutate(
+    # 12 month change in price (log difference = roughly a percent change)
+    price_change_12m      = log(median_price) - dplyr::lag(log(median_price), 12),
+    # 12 month change in the rate, in percentage points
+    rate_change_12m       = rate30 - dplyr::lag(rate30, 12),
+    # the same rate change, but from 3 months earlier (rates act with a delay)
+    rate_change_3m_before = dplyr::lag(rate_change_12m, 3)
+  )
+
+# three correlations: levels, changes in the same month, changes with a 3 month delay
+market_changes %>%
+  summarise(
+    levels                    = cor(log(median_price), rate30),
+    yearly_changes_same_month = cor(price_change_12m, rate_change_12m, use = "complete.obs"),
+    yearly_changes_rate_3m_earlier = cor(price_change_12m, rate_change_3m_before,
+                                         use = "complete.obs")   # skip months with no lag yet
+  ) %>%
+  mutate(across(everything(), ~ round(.x, 2)))
+```
+
+```{r fig.width=7, fig.height=4.5}
+# each point = one month: rate change (3 months earlier) against price change
+market_changes %>%
+  filter(!is.na(price_change_12m), !is.na(rate_change_3m_before)) %>%  # drop the first months (no lag)
+  ggplot(aes(rate_change_3m_before, price_change_12m, color = format(month, "%Y"))) +
+  geom_point(size = 2.5) +
+  geom_hline(yintercept = 0, linetype = 2) +        # above the line = prices still rising
+  scale_y_continuous(labels = scales::percent) +
+  scale_color_brewer(palette = "Set2", name = "Year") +
+  theme_minimal(base_size = 12) +
+  labs(x = "Change in mortgage rate over 12 months, 3 months earlier (points)",
+       y = "Change in median price over 12 months",
+       title = "When rates jump, price growth slows a few months later")
+```
+
+How to read these numbers:
+
+-   **Levels move together** (a positive correlation). That does not
+    mean higher rates raise prices. Both series simply rose over these
+    years. Two trends always look related.
+-   **Changes tell the real story.** When rates rise faster, price growth
+    slows a few months later (a negative correlation).
+
+So why not add the rate as a feature?
+
+1.  It has **one value per month**. Our training data covers only 12
+    months, and in 2023 rates peaked in October, just as prices start
+    their winter dip. The model cannot separate the rate from the season.
+2.  Its effect is **slow and works through changes**, so learning it
+    needs many years of data. Even then, a model trained on 2021 to 2023
+    can learn the wrong sign from the shared upward trend.
+3.  Tree models **cannot extrapolate** to values they have not seen.
+4.  It has its own **timing trap** (check 1). A sale is agreed weeks
+    before it is recorded, so only rates from before the agreement are
+    fair to use.
+
+#### Why Not Just Add a Time Trend?
+
+If the market moves, why not give the model the sale date as a number?
+The answer depends on the model family, and it shows a key difference
+between them:
+
+| Model | What it does with a time trend | Result on 2024 sales |
+|----|----|----|
+| Linear (OLS, lasso) | **extends** the trend line into the future | can fix the bias, but only while the trend continues; at a turning point (mid 2022) it keeps climbing and overprices |
+| Trees, forests, boosting | **freezes** at the latest months it saw, because a tree only predicts averages of training sales | cannot fix the bias; here the latest months are November and December 2023, the winter low |
+
+In a separate check with three years of training data (2021 to 2023),
+adding a time trend to a boosted model left the bias unchanged (median
+ratio 0.942 before, 0.943 after). Adding it to a linear model removed
+the bias (1.008). That looks like a success, but it was partly luck:
+prices rose in 2021, fell in late 2022, and the straight line through
+them happened to land near early 2024 prices.
+
+### Market Level vs. Home Value
+
+This is why valuation teams split the problem in two:
+
+> **price = market level in month t × this home's value relative to the market**
+
+-   **The ML models in this lab estimate the second part**: what size,
+    location and grade are worth compared with other homes.
+-   **The first part is a time series**: a price index with a trend and
+    a seasonal pattern, tied to mortgage rates and the economy.
+
+In practice, teams adjust past sales to a common date with the index
+(assessors call this a *time adjustment of sales*), model relative
+value, and update the index every month as new sales arrive. They also
+watch the median ratio, the way we did, to see when the market has
+moved.
+
+Could a time series model have seen the 2024 jump coming? We built a
+seasonally adjusted monthly price index from all `kingCoData` sales and
+asked what a forecast made in December 2023 would have said. It expected
+January to March 2024 prices about 4% **below** the 2023 average (the
+usual winter dip). In fact they came in about 5% **above** it, mostly in
+February and March. Nothing in 2023 hinted at that jump. The honest
+lesson is not "a time series model would have fixed it". It is that
+**markets turn without warning**, so a valuation model must be
+re-indexed or retrained often, and its median ratio watched month by
+month.
+
+------------------------------------------------------------------------
+
+## Part 6: Finding Submarkets with k-means and PCA
+
+Now we drop the price column as a *target* and ask: **which parts of the
+county behave alike?** The lecture clustered zip codes. `kingCoData`
+has no zip codes, so we use the county's **assessment areas**, which
+are a similar size.
+
+There is no test set here. Clustering is descriptive, so we check a
+result by asking whether the groups are stable, nameable, and sensible
+on a map.
+
+> ⚠️ **Leakage note.** This profile uses sale prices. That is fine for
+> describing submarkets. If you wanted to feed cluster labels into a
+> price model, you would have to build the clusters from training data
+> only.
+
+### Build an Area Profile
+
+We describe each area with six features, close to the six used in the
+lecture.
+
+```{r}
+# one row per assessment area, describing its 2023 sales
+area_profile <- train_data %>%
+  group_by(area) %>%
+  summarise(
+    n_sales        = n(),
+    median_price   = median(sale_price),
+    price_per_sqft = median(sale_price / sqft),
+    median_sqft    = median(sqft),
+    log_lot        = median(log(sqft_lot)),     # lot size is very skewed, so use its log
+    year_built     = median(year_built),
+    view_share     = mean(view_mountains + view_water + view_skyline > 0),  # share of homes with any view
+    lat            = mean(latitude),            # center of the area, for the map
+    lon            = mean(longitude),
+    submarket      = first(submarket)           # the data author's own grouping, for comparison
+  ) %>%
+  filter(n_sales >= 20)  # medians from very few sales are noisy
+
+nrow(area_profile)       # number of areas we will cluster
+```
+
+### Scale First (Habit 1)
+
+k-means adds up distances in raw units. Without scaling, price per area
+(hundreds of thousands) would swamp everything else (Lecture 9, slide
+27). We also log the median price, which is right skewed across areas,
+before scaling.
+
+```{r}
+# the six features k-means will use
+cluster_vars <- c("median_price", "price_per_sqft", "median_sqft",
+                  "log_lot", "year_built", "view_share")
+
+X <- area_profile %>%
+  mutate(median_price = log(median_price)) %>%  # price is skewed across areas: log it first
+  select(all_of(cluster_vars)) %>%
+  scale()                                       # mean 0, sd 1 for each column (habit 1)
+```
+
+### Choose k: Elbow and Silhouette (Habits 2 and 3)
+
+We restart k-means 25 times for each k (`nstart = 25`) because each run
+can stop at a different local minimum.
+
+```{r}
+set.seed(519)  # k-means starts from random centers
+k_values <- 1:10
+
+# within cluster sum of squares for k = 1 to 10 (25 random starts each, keep the best)
+wss <- map_dbl(k_values, ~ kmeans(X, centers = .x, nstart = 25)$tot.withinss)
+
+# average silhouette for each k (how much closer each area is to its own cluster)
+sil <- map_dbl(k_values, function(k) {
+  if (k == 1) return(NA_real_)                  # silhouette needs 2+ clusters
+  km <- kmeans(X, centers = k, nstart = 25)
+  mean(silhouette(km$cluster, dist(X))[, "sil_width"])   # dist(X) = distances between areas
+})
+```
+
+```{r fig.width=9, fig.height=3.5}
+# elbow and silhouette plots side by side
+tibble(k = k_values, `Within cluster sum of squares (lower is tighter)` = wss,
+       `Average silhouette (higher is better)` = sil) %>%
+  pivot_longer(-k) %>%                          # long format: one panel per measure
+  ggplot(aes(k, value)) +
+  geom_line(color = "#4B2E83", linewidth = 1) +
+  geom_point(color = "#4B2E83", size = 2.5) +
+  facet_wrap(~ name, scales = "free_y") +
+  scale_x_continuous(breaks = k_values) +       # a tick for every k
+  theme_minimal(base_size = 12) +
+  labs(x = "Number of clusters (k)", y = NULL)
+```
+
+WSS always falls as k grows, so we look for a bend, not a minimum.
+Silhouette compares how close each area is to its own cluster versus
+the next nearest one. With few points (about 90 areas) and no sharp
+groups, the silhouette can keep rising as k grows, because tiny clusters
+look tight. That does not mean 10 submarkets are better than 4. As in the lecture (slide 28), the numbers give
+hints and **you** decide, based on whether the groups are useful and
+nameable. We use k = 4 below; you will revisit this choice.
+
+```{r}
+set.seed(519)  # set the seed again so this result does not depend on earlier chunks
+k_chosen <- 4
+km <- kmeans(X, centers = k_chosen, nstart = 25)                   # final clustering
+area_profile <- area_profile %>% mutate(cluster = factor(km$cluster))  # attach the cluster labels
+
+# profile of each cluster: medians of the area features, in readable units
+area_profile %>%
+  group_by(cluster) %>%
+  summarise(areas          = n(),
+            median_price   = scales::dollar(median(median_price)),
+            price_per_sqft = scales::dollar(median(price_per_sqft)),
+            median_sqft    = median(median_sqft),
+            lot_sqft       = round(exp(median(log_lot))),   # back from log to square feet
+            year_built     = median(year_built),
+            view_share     = round(median(view_share), 2))
+```
+
+### Map the Submarkets
+
+```{r fig.width=7, fig.height=7}
+# each area as a point at its center, colored by cluster, sized by number of sales
+ggplot(area_profile, aes(lon, lat, color = cluster, size = n_sales)) +
+  geom_point(alpha = 0.8) +
+  coord_quickmap() +                    # keep the map's proportions roughly right
+  scale_color_brewer(palette = "Set2") +
+  scale_size_area(max_size = 8) +       # point area grows with the number of sales
+  theme_minimal(base_size = 12) +
+  labs(x = "Longitude", y = "Latitude", color = "Cluster", size = "Sales",
+       title = "King County assessment areas grouped by k-means",
+       subtitle = "Each point is the center of one assessment area")
+```
+
+### PCA: Why Do the Clusters Separate?
+
+PCA turns the six standardized features into a few new axes that follow
+the spread of the data (Lecture 9, slides 30 to 33).
+
+```{r}
+pca <- prcomp(X)                 # principal components of the six scaled features
+summary(pca)                     # share of variance explained by each component
+round(pca$rotation[, 1:2], 2)    # loadings: the weight of each feature in PC1 and PC2
+```
+
+```{r fig.width=7, fig.height=5}
+# each area placed by its PC1 and PC2 scores, colored by its k-means cluster
+as_tibble(pca$x[, 1:2]) %>%                      # pca$x holds each area's component scores
+  bind_cols(area_profile %>% select(cluster)) %>%
+  ggplot(aes(PC1, PC2, color = cluster)) +
+  geom_point(size = 3, alpha = 0.8) +
+  scale_color_brewer(palette = "Set2") +
+  theme_minimal(base_size = 12) +
+  labs(title = "Assessment areas on the first two principal components")
+```
+
+The signs of the components are arbitrary. Name each axis by looking at
+which loadings are large.
+
+Finally, compare our clusters with the submarkets that the data's author
+drew by hand (`submarket`, letters A to S):
+
+```{r}
+# cross table: how many areas of each k-means cluster fall in each hand drawn submarket
+table(cluster = area_profile$cluster, submarket = area_profile$submarket)
+```
+
+------------------------------------------------------------------------
+
+## 📚 TODO: Review the Code
+
+**1 point**
+
+Run every chunk and read the comments. You are encouraged to change the
+models (other features, other grids). Reply
+"yes" once you have reviewed them.
+
+yes
+
+## 📚 TODO: Exploration and Transformation Decisions
+
+**2 points**
+
+1.  [1 pt] Use `shape_table` and the table at the end of Part 2. For
+    `sale_price`, `sqft_lot` and `beds`, state whether you would log
+    transform each one **for the lasso model**, and give the number
+    (skewness, max / median, or number of unique values) that supports
+    your choice. Would your answers change **for the random forest**?
+    Why or why not?
+2.  [1 pt] Pick one finding from Part 2 (not the skewness of price) and
+    the modeling decision it led to. Then explain why all exploration in
+    Part 2 used `train_data` only.
+    
+```{r}
+shape_table
+```
+  1. sale_price: log, becuase strongly right-skewed (skew_raw = 4.006)
+  sqft_lot: log, max significantly larger than median, indicating extreme outliers (skew_raw = 15.81, max/median = 289)
+  beds: no log, only 10 unique value
+  
+  For random forest: For the predictors, no log is needed, becuase log does not change order, the tree gives consistent results regardless of log or not. But sale_price is an excpetion, it is the outcome/target, not a predictor. Logging transforms the error into percentage and significantly reduces it. 
+  
+  2. The distribution of sqft_lot is extremly right-skewed (15.81) with a maximum-to-median ratio of 289. This supports log transformation for te lasso model. All exploration only used train_data because it precents data leakage. Using test data will compromise data independence and introduce selection bias to the evaluation, producing overly optimistic evaluation. 
+
+## 📚 TODO: Leakage Audit
+
+**2 points**
+
+1.  [1 pt] For each item below, name the leakage check from Part 1
+    (1 to 4) that it fails, and explain why in one sentence.
+    1.  The column `sale_nbr` (how many times the home sold between
+        1999 and 2025).
+    2.  The column `zoning` (the zoning on the 2025 assessor record).
+    3.  Rows with `join_status` equal to `rebuilt - before`.
+    4.  Choosing which variables to log after looking at the 2024 test
+        sales.
+2.  [1 pt] Compare `cv_rmse_log` with `test_rmse_log`, and look at the
+    `median_ratio` column of the scoreboard. Is the model biased on 2024
+    sales? Why would a random 80/20 split of 2023 sales hide this? Using
+    *Looking Back*, explain why adding the monthly mortgage rate or a
+    time trend would not fix the problem for the random forest, and why
+    the answer is different for OLS.
+
+sale_nbr (timing): contains datat from 1999-2025, so if a house is sold twice, it will contain future information that should not be known at a particular time.
+zoning (timing): similar to sale_nbr, zoning changes
+rebuilt - before (match): a house is sold and rebuilt, the dataset describes new house feature with old transaction price
+Choosing which variables to log after looking at the 2024 test (split): test data should be untouched
+
+Yes, the model are biased low. Test RMSE is higher than CV RMSE given median ratio is 0.95, therefore 2024 home is underpriced. A random 80/20 split of 2023 sales would hide this temporal bias because both sets come from the same priod, value appreciation is omitted. 
+
+Adding mortagage rates: unlikely to solve the problem, as the 12 months of data is insufficient for separating interest rate effects from seasonal patterns. 
+
+Random forest: no use here, because trees cannot extrapolate beyond the data they were trained on. Adding a time trend also would not help, as a tree only predicts averages. 
+
+OLS: can fix the bias, because it can extrapolate a liner trend. But it is static, means that if market condition shifted it will under/over estimate.
+## 📚 TODO: Reading the Lasso
+
+**1 point**
+
+Pick one predictor that the lasso set to exactly zero (or, if none were
+zero, the one with the smallest coefficient). Can we conclude that it
+has **no association** with sale price? Why or why not? *(Hint: think
+about correlated predictors, about what an area dummy is compared
+with, and about what the penalty is trying to do.)*
+
+No, lasso set something zero only means that it is less important, in other words, provides no additional predictive information (the benefit is insufficient for offsetting penalty). For example, if one knows a house is 4 bed, the bathroom number is relatively less important, because 4b0b houses are virtually non-existent. In this case year_built_ns_3 is an example, it is only one of the three spline pieces for the curve of year built, the other two is still there, and there is eff_year that furthuer corrects the information. 
+
+## 📚 TODO: The Scoreboard
+
+**2 points**
+
+1.  [1 pt] Which model wins on MdAPE? Does the ranking change if you use
+    RMSE instead? Explain why the two metrics can disagree.
+2.  [1 pt] Look at the price tier chart and the PRD column. Is the best
+    model regressive? Who would be hurt if a county used it to set
+    property taxes?
+
+1. Random forest ranks first on MdAPE(highly similar to boosting of 8.4%), and boosting performs better than RMSE. The reason is that RMSE count in USD and squares errors, so a few misses on expensive houses will increase the error significantly, while MdAPE counts in median percent error and reflects more of a averages house and is less sensitive to extreme observations. 
+
+2. PRD = 1.04 > 1.03(upper benchmark), means that the model is regressive: cheap houses are tend to be overestimated, and vice versa. Making it to determine property tax is detrimental to the owners of cheaper houses.
+
+
+
+## 📚 TODO: Trees
+
+**2 points**
+
+1.  [1 pt] You build a decision tree to predict whether a mortgage will
+    be paid back (a classification problem). Give **two strategies**
+    for each situation and briefly explain why:
+    1.  High training error and high testing error.
+    2.  Low training error but high testing error.
+2.  [1 pt] A transportation agency wants to tell walking trips from
+    biking trips using speed data. A node in its tree holds 6 training
+    trips: 2 walking and 4 biking. Calculate the Gini index of this
+    node (Lecture 9, slide 9). What would the Gini index be if the node
+    held 3 walking and 3 biking trips? Which node is more "pure"?
+    
+   1.  High training and high testing error means the model is underfitting, increase tree_depth will help capture more patterns. Or add more features will help its split. 
+    Low training error but high testing error means that the model is overfitting, we do the opposite of what we do for overfitting: prune the tree, or adopt bagging. 
+    
+    2. 2 walking and 4 biking: 1 - (2/6)2- (4/6)2 = 4/9 
+      3 walking and 3 biking: 1 - (1/2)2 - (1/2)2 = 0.5 
+      
+      The first node is more "pure" because its gini is smaller, the second node provides a fifty fifty chance, which is the highest gini possible sncario. 
+    
+    
+
+## 📚 TODO: Submarkets
+
+**3 points**
+
+1.  [1 pt] Look at the elbow and silhouette plots. Which k do they
+    suggest? Would you keep k = 4 or choose another value? Justify your
+    choice with the plots **and** with whether you can name the groups.
+2.  [1 pt] Give each of your clusters a short name based on its profile
+    table and the map. Use PCA loadings to describe what PC1 and PC2
+    measure.
+3.  [1 pt] True or false? Explanation is optional.
+    1.  If you run k-means several times with the same initial cluster
+        centers, you get the same clusters.
+    2.  k-means always converges.
+    3.  k-means always converges to the global optimum.
+    4.  k-means is sensitive to the scale of the features.
+
+1. The elbow bends around k = 3. The silhouette is lowest at k = 4 and highest at k = 9. All silhouette values are low. so the groups are not sharply separated. k = 9 looks good mainly because the clusters are tiny. As silhouette measures how much closer each data point is to its own cluster than to its nearst cluster, the more clusters, the smaller they are, and the smaller they are, the closer they are. I would keep k = 4 because it is near the elbow and its four groups are distinguishable and meaningful. k = 9 is too much of a split. 
+
+2. 
+  Cluster 1: Newer suburbs, relatively new(1988), large homes and lots (2420sqft), middle price($1,179,000)
+  Cluster 2 : Afforable suburbs, cheapest($670,000)
+  Cluster 3 : high-end areas, most expensive ($1,855,000)  and large (2,740sqft)
+  Cluster 4 : New-York style urban neighbourhoods: oldest (1950), smallest (1,800sqft), but high price per sqft. 
+  
+3. 
+  TRUE
+  TRUE
+  FALSE
+  TRU
+  
+  PC1 measures how expensive and upscale an area is (in other words, how classy): price, price per sqft, size and views all load positively. PC2 measures urban versus subruban: igh for older homes on small lots with high price/sqft, and low p/s for newer, larger homes on big lots.  
+## Acknowledgement
+
+The materials are developed by Siman Ning and [Haoyu Yue](https://www.yuehaoyu.com), based on materials from [Dr. Feiyang Sun at UC San
+Diego](https://fsun.ucsd.edu), Christian Phillips at the University of
+Washington, and [Dr. Charles Lanfear at the University of
+Cambridge](https://clanfear.github.io).
