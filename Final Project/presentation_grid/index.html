@@ -1,0 +1,237 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Eight figures board</title>
+<meta name="claude:search" content="A presenter's board for a housing affordability study: eight figures on a contact sheet that open into a near full-screen view with a one-line headline, animated key numbers and a short speaking cue. Arrow keys, number keys and a progress strip move between figures. Ink and brick red, editorial research style.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+/* VOICE work: a presenter's own cue board, almost wordless, the figures carry it
+   IDEA a contact sheet that opens into a stage cue card: big print, one headline, one number, one cue
+   PICTURE the eight real figures; open one and it fills the stage while its number counts up beside it
+   COLOUR paper white, ink #1B1F24, brick #9C3B2A for key figures and numbers, slate for question tags
+   TYPE Georgia for headlines and numbers, Inter for labels
+   LAYOUT title + three one-word questions, 4 x 2 sheet; viewer = figure 70% / cue column 30%, progress strip below; phones stack */
+:root{color-scheme:light dark;--bg:light-dark(#FFFFFF,#14171B);--ink:light-dark(#1B1F24,#ECEDEF);--text2:light-dark(#4A5159,#B9BEC5);--muted:light-dark(#7A818A,#8D949C);--hair:light-dark(#E4E6E9,#2C3137);--brick:light-dark(#9C3B2A,#E07A62);--slate:light-dark(#4F6678,#8FA6B8)}
+:root[data-theme=light]{color-scheme:light}
+:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 Inter,"Segoe UI",system-ui,sans-serif;overflow-x:clip}
+.band{padding:clamp(22px,3vw,44px) max(4vw,16px)}
+.wrap{max-width:1240px;margin:0 auto}
+.serif{font-family:Georgia,"Times New Roman",serif}
+h1{font-family:Georgia,serif;font-weight:400;font-size:clamp(30px,3.6vw,46px);line-height:1.05;letter-spacing:-.015em;margin:0}
+.intro{grid-area:t;display:flex;flex-direction:column;gap:16px;padding:4px 0 0;border-top:2px solid var(--ink);padding-top:18px}
+.rqs{display:grid;gap:6px;margin:0;padding:0;list-style:none;font-size:16px;color:var(--text2)}
+.rqs b{font-family:Georgia,serif;font-weight:400;color:var(--slate);display:inline-block;width:3em}
+/* two key figures are the focal points: big tiles on a diagonal, the rest around them */
+.sheet{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:clamp(12px,1.6vw,22px);grid-template-rows:repeat(4,1fr);grid-template-areas:"t t f1 f2" "f3 f3 f4 f5" "f3 f3 f6 f6" "f7 f8 f6 f6"}
+.tile{grid-area:var(--area);appearance:none;border:1px solid var(--hair);background:var(--bg);color:inherit;font:inherit;text-align:left;padding:0;cursor:pointer;display:flex;flex-direction:column;transition:border-color .2s;animation:rise .55s cubic-bezier(.2,.7,.2,1) both;animation-delay:calc(var(--i) * 60ms)}
+.tile:hover{border-color:var(--ink)}
+.tile.key:hover{border-color:var(--brick);outline:1px solid var(--brick)}
+.tile.key .thumb{aspect-ratio:auto;flex:1 1 0;min-height:0;position:relative}
+.tile.key .thumb img{position:absolute;inset:10px;width:calc(100% - 20px);height:calc(100% - 20px)}
+.tile.key .cap{padding:14px 16px 16px;gap:14px}
+.tile.key .n{font-size:38px}
+.tile.key .cap strong{font-family:Georgia,serif;font-weight:400;font-size:clamp(19px,1.7vw,24px);line-height:1.2}
+.tile:focus-visible{outline:2px solid var(--ink);outline-offset:2px}
+.tile.key{border-color:var(--brick)}
+.thumb{aspect-ratio:4/3;background:#fff;display:flex;align-items:center;justify-content:center;padding:8px;border-bottom:1px solid var(--hair);overflow:hidden}
+.thumb img{max-width:100%;max-height:100%;object-fit:contain;display:block;transition:transform .35s ease}
+.tile:hover .thumb img{transform:scale(1.03)}
+.cap{display:flex;align-items:baseline;gap:10px;padding:10px 12px 12px}
+.cap .n{font-family:Georgia,serif;font-size:24px;line-height:1;color:var(--muted)}
+.tile.key .n{color:var(--brick)}
+.cap strong{font-weight:500;font-size:15px;line-height:1.3}
+.cap .rq{margin-left:auto;font-size:12.5px;color:var(--slate);white-space:nowrap}
+.keys{margin:14px 0 0;font-size:13px;color:var(--muted)}
+kbd{font:inherit;border:1px solid var(--hair);border-bottom-width:2px;padding:0 5px;border-radius:3px;color:var(--text2)}
+@keyframes rise{from{opacity:0;transform:translateY(14px)}to{opacity:1;transform:none}}
+/* stage */
+dialog{border:0;padding:0;background:var(--bg);color:var(--ink);width:min(1480px,98vw);height:min(940px,96vh);max-width:98vw;max-height:96vh;box-shadow:0 0 0 1px var(--hair)}
+dialog[open]{display:grid;grid-template-rows:minmax(0,1fr) auto;animation:pop .32s cubic-bezier(.2,.7,.2,1)}
+dialog::backdrop{background:rgba(16,18,22,.78);animation:fade .3s ease}
+dialog:fullscreen{width:100vw;height:100vh;max-width:none;max-height:none}
+@keyframes pop{from{opacity:0;transform:scale(.97)}to{opacity:1;transform:none}}
+@keyframes fade{from{opacity:0}}
+.stage{display:grid;grid-template-columns:minmax(0,7fr) minmax(0,3fr);min-height:0}
+.big{background:#fff;display:flex;align-items:center;justify-content:center;padding:18px;min-height:0;overflow:hidden;border-right:1px solid var(--hair)}
+.big img{max-width:100%;max-height:100%;object-fit:contain;display:block}
+.cue{padding:24px 26px;display:flex;flex-direction:column;gap:18px;min-height:0;overflow:auto}
+.head{display:flex;justify-content:space-between;align-items:center;gap:8px}
+.tag{font-size:13px;color:var(--slate)}
+.tag b{font-family:Georgia,serif;font-weight:400;font-size:15px}
+.tools{display:flex;gap:6px}
+.btn{appearance:none;font:inherit;font-size:15px;min-width:44px;min-height:44px;padding:0 12px;border:1px solid var(--hair);background:var(--bg);color:var(--ink);cursor:pointer;transition:border-color .2s,background .2s}
+.btn:hover{border-color:var(--muted)}
+.btn:focus-visible{outline:2px solid var(--ink);outline-offset:1px}
+.cue h2{font-family:Georgia,serif;font-weight:400;font-size:clamp(24px,2.3vw,34px);line-height:1.12;letter-spacing:-.01em;margin:0;text-wrap:balance}
+.stats{display:grid;gap:14px}
+.stat .v{font-family:Georgia,serif;font-size:clamp(34px,3.6vw,54px);line-height:1;letter-spacing:-.02em;white-space:nowrap;font-variant-numeric:tabular-nums}
+.stat:first-child .v{color:var(--brick)}
+.stat .l{font-size:14px;color:var(--muted);margin-top:4px}
+.stat+.stat .v{font-size:clamp(24px,2.2vw,32px);color:var(--ink)}
+.say{margin-top:auto;border-left:2px solid var(--brick);padding:2px 0 2px 12px;font-size:16px;line-height:1.4}
+.say span{display:block;font-size:13px;color:var(--muted);margin-top:4px}
+.strip{display:grid;grid-template-columns:repeat(8,minmax(0,1fr));gap:4px;padding:10px 14px 12px;border-top:1px solid var(--hair)}
+.dot{appearance:none;border:0;background:none;padding:10px 0 4px;cursor:pointer;color:var(--muted);font:12.5px/1 Inter,sans-serif;text-align:left}
+.dot::before{content:"";display:block;height:3px;background:var(--hair);margin-bottom:6px;transition:background .3s}
+.dot.on{color:var(--ink)}
+.dot.on::before{background:var(--ink)}
+.dot.key.on::before{background:var(--brick)}
+.dot:focus-visible{outline:2px solid var(--ink)}
+/* enter motion inside the stage, replayed on every change */
+.go .big img{animation:slide .45s cubic-bezier(.2,.7,.2,1) both}
+.go .cue>*{animation:rise .45s cubic-bezier(.2,.7,.2,1) both}
+.go .cue>*:nth-child(2){animation-delay:.06s}
+.go .cue>*:nth-child(3){animation-delay:.12s}
+.go .cue>*:nth-child(4){animation-delay:.2s}
+@keyframes slide{from{opacity:0;transform:translateX(calc(var(--dir,1) * 28px)) scale(.985)}to{opacity:1;transform:none}}
+@media(max-width:980px){
+ .sheet{grid-template-columns:repeat(2,minmax(0,1fr));grid-template-rows:none;grid-template-areas:none}
+ .tile,.intro{grid-area:auto}
+ .intro,.sheet .tile.key{grid-column:span 2}
+ .tile.key .thumb{aspect-ratio:4/3;flex:none}
+}
+@media(max-width:760px){
+ dialog{width:100vw;height:100%;max-width:100vw;max-height:100%;margin:0}
+ dialog[open]{display:block;overflow:auto}
+ .stage{grid-template-columns:minmax(0,1fr)}
+ .big{border-right:0;border-bottom:1px solid var(--hair);padding:10px}
+ .cue{overflow:visible;padding:18px 16px}
+ .tools{position:fixed;top:10px;right:10px;z-index:2}
+ .tools .btn{box-shadow:0 0 0 1px var(--muted)}
+ .fs{display:none}
+ .strip{grid-template-columns:repeat(4,minmax(0,1fr))}
+ .cap .rq{display:none}
+}
+@media(prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+<main class="band">
+ <div class="wrap">
+  <div class="sheet" id="sheet">
+   <div class="intro">
+    <h1>8 figures, 3 questions</h1>
+    <ul class="rqs">
+     <li><b>RQ1</b>What changed?</li>
+     <li><b>RQ2</b>Where?</li>
+     <li><b>RQ3</b>What predicts it?</li>
+    </ul>
+    <p class="keys"><kbd>1</kbd>–<kbd>8</kbd> open · <kbd>←</kbd> <kbd>→</kbd> step · <kbd>F</kbd> full screen · <kbd>Esc</kbd> back</p>
+   </div>
+  </div>
+ </div>
+</main>
+
+<dialog id="dlg" aria-labelledby="dHead">
+ <div class="stage" id="stage">
+  <div class="big"><img id="dImg" alt=""></div>
+  <div class="cue">
+   <div class="head"><span class="tag" id="dTag"></span><span class="tools"><button class="btn fs" id="fs" aria-label="Full screen" title="Full screen (F)">⤢</button><button class="btn" id="close" aria-label="Close" title="Close (Esc)">×</button></span></div>
+   <h2 id="dHead" tabindex="-1" autofocus style="outline:none"></h2>
+   <div class="stats" id="dStats"></div>
+   <div class="say" id="dSay"></div>
+  </div>
+ </div>
+ <nav class="strip" id="strip" aria-label="Figures"></nav>
+</dialog>
+
+<script>
+{
+const F = [
+ {f:"fig1_zhvi_index.png", rq:1, s:"2", label:"Prices, 2019–24",
+  head:"Up ~50% in all three counties", stats:[["+50%","home values, 2019 → 2024"],["Mid-2022","peak, then rate hikes"]], say:"Same story everywhere."},
+ {f:"fig2_county_boxplots.png", rq:1, s:"2", label:"By county",
+  head:"Values beat incomes in every county", stats:[["+53% vs +34%","median home value vs income"],["+58% vs +30%","Snohomish, widest gap"]], say:"Brick box above slate box — every time."},
+ {f:"fig3_value_vs_income_growth.png", rq:1, s:"2", key:true, label:"Values vs incomes",
+  head:"Most ZIPs sit above parity", stats:[["77%","of ZIPs: values outran incomes"],["100%","in Snohomish"]], say:"117 of 152 ZIPs above the line."},
+ {f:"fig4_map_zhvi_growth.png", rq:1, s:"2 · optional", label:"Growth map",
+  head:"Eastside fastest, downtown slowest", stats:[["+81%","Sammamish"],["−6%","downtown Seattle (98121)"]], say:"Skip if short on time."},
+ {f:"fig5_map_pti_change.png", rq:2, s:"3", label:"Price-to-income",
+  head:"Less affordable almost everywhere", stats:[["+11%","value-to-income ratio, median ZIP"],["5.7 → 6.4","years of income"]], say:"Price alone looks mild…"},
+ {f:"fig6_map_payment_share_2024.png", rq:2, s:"3", key:true, label:"Mortgage share",
+  head:"A mortgage now takes 40% of income", stats:[["26% → 40%","payment share, 2019 → 2024"],["91%","of ZIPs above the 30% line"],["29%","if rates had stayed at 2019 levels"]], say:"Rates, more than prices, drove the jump."},
+ {f:"fig7_scatter_rq3.png", rq:3, s:"4", label:"What predicts it",
+  head:"Denser, more rental ZIPs gained less", stats:[["r = −0.66","multifamily share"],["r = −0.64","renter share"]], say:"Correlation, not causation."},
+ {f:"fig8_ols_diagnostics.png", rq:3, s:"4 · backup", label:"Diagnostics",
+  head:"Robust and spatial errors needed", stats:[["I = 0.61","residual Moran's I"],["p < .001","heteroskedasticity"]], say:"Backup — only if asked."}
+];
+const $ = id => document.getElementById(id);
+const esc = s => String(s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const still = matchMedia("(prefers-reduced-motion: reduce)");
+
+$("sheet").insertAdjacentHTML("beforeend", F.map((x, i) => `
+ <button class="tile${x.key ? " key" : ""}" style="--i:${i};--area:f${i + 1}" data-i="${i}" aria-label="Figure ${i + 1}: ${esc(x.head)}">
+  <span class="thumb"><img src="figs/${x.f}" alt=""></span>
+  <span class="cap"><span class="n">${i + 1}</span><strong>${esc(x.key ? x.head : x.label)}</strong><span class="rq">RQ${x.rq}</span></span>
+ </button>`).join(""));
+$("strip").innerHTML = F.map((x, i) => `<button class="dot${x.key ? " key" : ""}" data-i="${i}" aria-label="Figure ${i + 1}">${i + 1}</button>`).join("");
+
+// count every number in a string up from zero, keeping its sign, decimals and the text around it
+function countUp(el, text) {
+ el.textContent = text;
+ if (still.matches || !/\d/.test(text) || /20\d\d|</.test(text)) return;   // leave years and p-values as they are
+ const parts = text.split(/(\d+(?:\.\d+)?)/);
+ const t0 = performance.now(), dur = 750;
+ const tick = now => {
+  const k = Math.min(1, (now - t0) / dur), e = 1 - (1 - k) ** 3;
+  el.textContent = parts.map((p, j) => j % 2 ? (+p * e).toFixed((p.split(".")[1] || "").length) : p).join("");
+  if (k < 1) requestAnimationFrame(tick);
+ };
+ requestAnimationFrame(tick);
+}
+
+const dlg = $("dlg"), stage = $("stage");
+let cur = 0;
+function show(i, dir) {
+ cur = (i + F.length) % F.length;
+ const x = F[cur];
+ stage.style.setProperty("--dir", dir < 0 ? -1 : 1);
+ $("dImg").src = "figs/" + x.f;
+ $("dImg").alt = x.head;
+ $("dTag").innerHTML = `<b>RQ${x.rq}</b> · Figure ${cur + 1}`;
+ $("dHead").textContent = x.head;
+ $("dStats").innerHTML = x.stats.map(() => `<div class="stat"><div class="v"></div><div class="l"></div></div>`).join("");
+ [...$("dStats").children].forEach((d, j) => { countUp(d.querySelector(".v"), x.stats[j][0]); d.querySelector(".l").textContent = x.stats[j][1]; });
+ $("dSay").innerHTML = `${esc(x.say)}<span>Speaker ${esc(x.s)}</span>`;
+ [...$("strip").children].forEach((d, j) => { d.classList.toggle("on", j === cur); d.setAttribute("aria-current", j === cur ? "true" : "false"); });
+ stage.classList.remove("go"); void stage.offsetWidth; stage.classList.add("go");
+ const h = "#fig" + (cur + 1);
+ if (location.hash !== h) history.replaceState(null, "", h);
+ if (!dlg.open) dlg.showModal();
+}
+function fullscreen() {
+ try {
+  if (document.fullscreenElement) document.exitFullscreen();
+  else if (dlg.requestFullscreen) dlg.requestFullscreen().catch(() => {});
+ } catch (e) {}
+}
+dlg.addEventListener("close", () => {
+ if (location.hash) history.replaceState(null, "", location.pathname + location.search);
+ const t = document.querySelector(`.tile[data-i="${cur}"]`); if (t) t.focus();
+});
+$("sheet").addEventListener("click", e => { const t = e.target.closest(".tile"); if (t) show(+t.dataset.i, 1); });
+$("strip").addEventListener("click", e => { const t = e.target.closest(".dot"); if (t) show(+t.dataset.i, +t.dataset.i >= cur ? 1 : -1); });
+$("close").addEventListener("click", () => dlg.close());
+$("fs").addEventListener("click", fullscreen);
+dlg.addEventListener("click", e => { if (e.target === dlg) dlg.close(); });
+document.addEventListener("keydown", e => {
+ if (e.metaKey || e.ctrlKey || e.altKey) return;
+ if (/^[1-8]$/.test(e.key)) { const n = +e.key - 1; show(n, n >= cur ? 1 : -1); return; }
+ if (!dlg.open) return;
+ if (e.key === "ArrowRight" || e.key === " " || e.key === "PageDown") { e.preventDefault(); show(cur + 1, 1); }
+ if (e.key === "ArrowLeft" || e.key === "PageUp") { e.preventDefault(); show(cur - 1, -1); }
+ if (e.key === "f" || e.key === "F") fullscreen();
+});
+const fromHash = () => { const m = /^#fig([1-8])$/.exec(location.hash); if (m) show(+m[1] - 1, 1); };
+window.addEventListener("hashchange", fromHash);
+fromHash();
+}
+</script>
+</body>
+</html>
